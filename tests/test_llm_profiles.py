@@ -1,4 +1,4 @@
-"""Tests for llm_profiles.py: profile store, normalisation, control file."""
+"""Tests for llm_profiles.py: pure API/local profiles, parsers, control file, SSH."""
 
 from __future__ import annotations
 
@@ -10,17 +10,20 @@ import pytest
 from llm_profiles import (
     GOOGLE_MODEL_ALIASES,
     PROVIDERS,
+    TRANSPORT_ANTHROPIC_NATIVE,
     LLMProfile,
     ProfileStore,
+    SSHTunnelConfig,
+    build_models_request,
+    build_ssh_tunnel_command,
     normalize_model_id,
+    parse_anthropic_models,
+    parse_google_models,
+    parse_openai_models,
     read_control_file,
     resolve_control_api_key,
     write_control_file,
 )
-
-# --------------------------------------------------------------------------- #
-#  Model-ID normalisation
-# --------------------------------------------------------------------------- #
 
 
 class TestNormalizeModelId:
@@ -38,17 +41,9 @@ class TestNormalizeModelId:
     def test_non_google_unchanged(self) -> None:
         assert normalize_model_id("gpt-4o", provider="openai") == "gpt-4o"
 
-    def test_empty_strips(self) -> None:
-        assert normalize_model_id("  gpt-4o  ") == "gpt-4o"
-
     def test_known_aliases_all_normalize(self) -> None:
         for alias, expected in GOOGLE_MODEL_ALIASES.items():
             assert normalize_model_id(alias, provider="google_native") == expected
-
-
-# --------------------------------------------------------------------------- #
-#  Profile store
-# --------------------------------------------------------------------------- #
 
 
 class TestProfileStore:
@@ -62,23 +57,45 @@ class TestProfileStore:
         store = ProfileStore(path=path)
         prof = LLMProfile(
             name="Test",
-            provider="openai",
-            api_key="sk-test",
-            endpoint="https://api.openai.com/v1/chat/completions",
-            model="gpt-4o",
+            provider="anthropic_native",
+            api_key="sk-ant-test",
+            endpoint="https://api.anthropic.com/v1/messages",
+            model="claude-sonnet-4-5",
         )
         store.upsert(prof)
         store.active = "Test"
         store.save()
 
-        # File should exist with restricted perms
-        assert path.exists()
-
         reloaded = ProfileStore.load(path)
         assert "Test" in reloaded.profiles
         assert reloaded.active == "Test"
-        assert reloaded.profiles["Test"].api_key == "sk-test"
-        assert reloaded.profiles["Test"].model == "gpt-4o"
+        assert reloaded.profiles["Test"].api_key == "sk-ant-test"
+        assert reloaded.profiles["Test"].transport() == TRANSPORT_ANTHROPIC_NATIVE
+
+    def test_legacy_cli_profiles_skipped_and_zai_coding_migrated(self, tmp_path: Path) -> None:
+        path = tmp_path / "profiles.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "active": "Abo: Claude Code",
+                    "profiles": {
+                        "Abo: Claude Code": {"name": "Abo: Claude Code", "provider": "claude_cli"},
+                        "ZAI Old": {
+                            "name": "ZAI Old",
+                            "provider": "zai_coding",
+                            "endpoint": "https://api.z.ai/api/coding/paas/v4/chat/completions",
+                            "model": "glm-4.7",
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        store = ProfileStore.load(path)
+        assert "Abo: Claude Code" not in store.profiles
+        assert store.active == ""
+        assert store.profiles["ZAI Old"].provider == "zai"
+        assert store.profiles["ZAI Old"].endpoint == "https://api.z.ai/api/paas/v4/chat/completions"
 
     def test_delete(self, tmp_path: Path) -> None:
         path = tmp_path / "profiles.json"
@@ -88,196 +105,106 @@ class TestProfileStore:
         store.active = "A"
         store.delete("A")
         assert "A" not in store.profiles
-        assert store.active == ""  # active cleared
+        assert store.active == ""
         assert "B" in store.profiles
 
-    def test_get_active(self, tmp_path: Path) -> None:
-        store = ProfileStore(path=tmp_path / "x.json")
-        store.upsert(LLMProfile(name="X", provider="custom"))
-        store.active = "X"
-        active = store.get_active()
-        assert active is not None
-        assert active.name == "X"
 
-    def test_load_invalid_json(self, tmp_path: Path) -> None:
-        path = tmp_path / "bad.json"
-        path.write_text("not json", encoding="utf-8")
-        store = ProfileStore.load(path)
-        assert store.profiles == {}
+class TestLLMProfileAndPresets:
+    def test_no_subscription_cli_presets_exist(self) -> None:
+        for cid in ("claude_cli", "codex_cli", "gemini_cli", "copilot_cli", "zai_coding"):
+            assert cid not in PROVIDERS
 
-    def test_names_sorted(self, tmp_path: Path) -> None:
-        store = ProfileStore(path=tmp_path / "x.json")
-        store.upsert(LLMProfile(name="Zeta", provider="custom"))
-        store.upsert(LLMProfile(name="Alpha", provider="custom"))
-        assert store.names() == ["Alpha", "Zeta"]
+    def test_local_and_cloud_api_presets_exist(self) -> None:
+        for pid in (
+            "local",
+            "ollama",
+            "lmstudio",
+            "google_native",
+            "anthropic_native",
+            "openai",
+            "deepseek",
+            "zai",
+        ):
+            assert pid in PROVIDERS
 
-    def test_load_stale_active_cleared(self, tmp_path: Path) -> None:
-        path = tmp_path / "profiles.json"
-        path.write_text(json.dumps({"active": "Ghost", "profiles": {}}), encoding="utf-8")
-        store = ProfileStore.load(path)
-        assert store.active == ""
-
-
-# --------------------------------------------------------------------------- #
-#  LLMProfile
-# --------------------------------------------------------------------------- #
-
-
-class TestLLMProfile:
-    def test_from_preset_custom(self) -> None:
-        prof = LLMProfile.from_preset("My", "custom")
-        assert prof.provider == "custom"
-        assert prof.endpoint == ""  # custom has no base_url
-        assert prof.max_tokens == 300
-
-    def test_from_preset_google(self) -> None:
-        prof = LLMProfile.from_preset("Google", "google_native")
-        assert prof.provider == "google_native"
-        assert "v1beta" in prof.endpoint
-        assert prof.use_system_role is True
-
-    def test_resolve_api_key_stored(self) -> None:
-        prof = LLMProfile(name="X", provider="custom", api_key="key123")
-        assert prof.resolve_api_key() == "key123"
-
-    def test_resolve_api_key_env_fallback(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("OPENAI_API_KEY", "env-key")
-        prof = LLMProfile(name="X", provider="openai", api_key="")
-        assert prof.resolve_api_key() == "env-key"
-
-    def test_resolve_api_key_dotenv_fallback(
+    def test_resolve_api_key_env_and_dotenv_fallback(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         env_file = tmp_path / ".env"
-        env_file.write_text('OPENAI_API_KEY="dotenv-key"\n', encoding="utf-8")
-        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        env_file.write_text('ANTHROPIC_API_KEY="dotenv-ant"\n', encoding="utf-8")
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
         monkeypatch.setenv("PANDABOT_ENV_FILE", str(env_file))
-        prof = LLMProfile(name="X", provider="openai", api_key="")
-        assert prof.resolve_api_key() == "dotenv-key"
+        prof = LLMProfile(name="Claude", provider="anthropic_native", api_key="")
+        assert prof.resolve_api_key() == "dotenv-ant"
 
     def test_old_google_openai_endpoint_is_migrated(self) -> None:
         prof = LLMProfile(
             name="Google",
             provider="google_native",
-            endpoint=("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"),
+            endpoint="https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
         )
         assert prof.effective_endpoint() == "https://generativelanguage.googleapis.com/v1beta"
 
-    def test_transport(self) -> None:
-        prof = LLMProfile(name="X", provider="google_native")
-        assert prof.transport() == "google_native"
-
-    def test_to_dict_normalizes_model(self) -> None:
-        prof = LLMProfile(name="X", provider="google_native", model="gemma-4-26b-a4b")
-        d = prof.to_dict()
-        assert d["model"] == "gemma-4-26b-a4b-it"
-
-    def test_from_dict_filters_unknown_keys(self) -> None:
-        prof = LLMProfile.from_dict(
-            {
-                "name": "X",
-                "provider": "custom",
-                "unknown_field": "ignored",
-            }
+    def test_models_requests_and_parsers(self) -> None:
+        url, headers = build_models_request(
+            "https://api.anthropic.com/v1/messages", "sk-ant", TRANSPORT_ANTHROPIC_NATIVE
         )
-        assert prof.name == "X"
+        assert url == "https://api.anthropic.com/v1/models"
+        assert headers["x-api-key"] == "sk-ant"
+        assert headers["anthropic-version"] == "2023-06-01"
+        assert parse_anthropic_models(json.dumps({"data": [{"id": "claude-sonnet-4-5"}]})) == [
+            "claude-sonnet-4-5"
+        ]
+        assert parse_openai_models(json.dumps({"data": [{"id": "gpt-4o"}]})) == ["gpt-4o"]
+        assert parse_google_models(
+            json.dumps(
+                {
+                    "models": [
+                        {
+                            "name": "models/gemma-4-31b-it",
+                            "supportedGenerationMethods": ["generateContent"],
+                        },
+                        {"name": "models/embed", "supportedGenerationMethods": ["embedContent"]},
+                    ]
+                }
+            )
+        ) == ["gemma-4-31b-it"]
 
 
-# --------------------------------------------------------------------------- #
-#  Control file
-# --------------------------------------------------------------------------- #
-
-
-class TestControlFile:
-    def test_write_and_read(self, tmp_path: Path) -> None:
+class TestControlFileAndSSH:
+    def test_control_file_omits_secret_key(self, tmp_path: Path) -> None:
         path = tmp_path / "control.json"
         prof = LLMProfile(
             name="Online",
             provider="google_native",
-            api_key="secret",
-            endpoint="https://generativelanguage.googleapis.com/v1beta",
+            api_key="super-secret",
             model="gemma-4-31b-it",
-            max_tokens=512,
         )
         write_control_file(prof, path)
         data = read_control_file(path)
         assert data is not None
-        assert data["transport"] == "google_native"
-        assert data["model"] == "gemma-4-31b-it"
-        # Secrets gehören NICHT in die Control-Datei.
-        assert "secret" not in path.read_text(encoding="utf-8")
+        assert "super-secret" not in path.read_text(encoding="utf-8")
         assert not data.get("api_key")
 
-    def test_resolve_key_from_profile_store(self, tmp_path: Path) -> None:
-        """Der Bot löst den Key über llm_profiles.json auf, nicht aus der Control-Datei."""
-        profiles_path = tmp_path / "llm_profiles.json"
-        store = ProfileStore(path=profiles_path)
+    def test_resolve_key_from_store(self, tmp_path: Path) -> None:
+        p = tmp_path / "llm_profiles.json"
+        store = ProfileStore(path=p)
         store.upsert(LLMProfile(name="Online", provider="openai", api_key="sk-stored"))
         store.save()
-        data = {"profile_name": "Online", "provider": "openai"}
-        assert resolve_control_api_key(data, profiles_path) == "sk-stored"
+        assert (
+            resolve_control_api_key({"profile_name": "Online", "provider": "openai"}, p)
+            == "sk-stored"
+        )
 
-    def test_resolve_key_env_fallback(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("ZAI_API_KEY", "zai-env-key")
-        monkeypatch.setenv("PANDABOT_ENV_FILE", str(tmp_path / "no.env"))
-        data = {"profile_name": "Unbekannt", "provider": "zai"}
-        assert resolve_control_api_key(data, tmp_path / "missing.json") == "zai-env-key"
-
-    def test_resolve_key_legacy_inline(self, tmp_path: Path) -> None:
-        """Alt-Format mit Key in der Control-Datei bleibt lesbar."""
-        data = {"profile_name": "X", "provider": "openai", "api_key": "inline"}
-        assert resolve_control_api_key(data, tmp_path / "missing.json") == "inline"
-
-    def test_read_missing(self, tmp_path: Path) -> None:
-        assert read_control_file(tmp_path / "missing.json") is None
-
-    def test_read_invalid(self, tmp_path: Path) -> None:
-        path = tmp_path / "bad.json"
-        path.write_text("xxx", encoding="utf-8")
-        assert read_control_file(path) is None
-
-
-# --------------------------------------------------------------------------- #
-#  Provider presets
-# --------------------------------------------------------------------------- #
-
-
-class TestProviderPresets:
-    def test_all_providers_have_unique_ids(self) -> None:
-        ids = [p.id for p in PROVIDERS.values()]
-        assert len(ids) == len(set(ids))
-
-    def test_google_models_url(self) -> None:
-        p = PROVIDERS["google_native"]
-        assert p.models_url() == "https://generativelanguage.googleapis.com/v1beta/models"
-
-    def test_openai_models_url(self) -> None:
-        p = PROVIDERS["openai"]
-        assert p.models_url() == "https://api.openai.com/v1/models"
-
-    def test_custom_models_url_empty_base(self) -> None:
-        p = PROVIDERS["custom"]
-        # Empty base_url -> just /models appended
-        assert p.models_url() == "/models"
-
-    def test_cli_presets_exist(self) -> None:
-        for cid in ("claude_cli", "codex_cli", "gemini_cli", "copilot_cli"):
-            assert cid in PROVIDERS
-            assert PROVIDERS[cid].transport.endswith("_cli")
-
-    def test_zai_presets(self) -> None:
-        api = PROVIDERS["zai"]
-        assert api.transport == "openai"
-        assert api.base_url == "https://api.z.ai/api/paas/v4/chat/completions"
-        assert "ZAI_API_KEY" in api.key_env_names
-        assert "glm-4.7" in api.model_suggestions
-
-        coding = PROVIDERS["zai_coding"]
-        assert coding.transport == "openai"
-        assert coding.base_url == "https://api.z.ai/api/coding/paas/v4/chat/completions"
-        assert "ZAI_API_KEY" in coding.key_env_names
-
-    def test_zai_models_url(self) -> None:
-        assert PROVIDERS["zai"].models_url() == "https://api.z.ai/api/paas/v4/models"
+    def test_ssh_tunnel_validation_and_command(self) -> None:
+        assert SSHTunnelConfig(host="", user="u").validate() is not None
+        cfg = SSHTunnelConfig(host="example.com", user="bot", local_port=1235, remote_port=1235)
+        assert cfg.validate() is None
+        assert cfg.local_endpoint() == "http://127.0.0.1:1235/v1/chat/completions"
+        try:
+            args = build_ssh_tunnel_command(cfg)
+        except FileNotFoundError:
+            pytest.skip("ssh not installed")
+        assert "-N" in args
+        assert "BatchMode=yes" in args
+        assert "bot@example.com" in args

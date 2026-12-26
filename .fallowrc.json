@@ -1,0 +1,4 @@
+{
+  "entry": ["overlay_static/overlay.js", "overlay_static/overlay.css"],
+  "ignorePatterns": [".venv/**", ".venv-gui/**", ".pi-subagents/**", "__pycache__/**"]
+}

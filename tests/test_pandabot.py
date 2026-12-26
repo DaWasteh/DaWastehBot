@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
@@ -46,7 +47,7 @@ def client() -> LLMClient:
 
 
 @pytest.fixture
-def bot(monkeypatch: pytest.MonkeyPatch) -> PandaBot:
+def bot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> PandaBot:
     """Erzeugt einen Bot und simuliert den Zustand nach event_ready.
 
     Der Konstruktor kommt mit den CI-Dummy-Werten aus den Umgebungsvariablen
@@ -54,6 +55,7 @@ def bot(monkeypatch: pytest.MonkeyPatch) -> PandaBot:
     ``event_ready`` aus ``self.user.name``.
     """
     monkeypatch.setattr(settings, "bot_name", "PandaBot")
+    monkeypatch.setattr(settings, "user_memory_dir", str(tmp_path / "uservault"))
     instance = PandaBot()
     instance._bot_login = "dawastehbot"
     return instance
@@ -1233,3 +1235,48 @@ def test_stop_strings_respect_online_provider_limit(
     local_stop = client._stop_strings()
     assert "<|im_start|>" in local_stop
     assert "<|im_end|>" in local_stop
+
+
+def test_format_twitch_schedule_handles_null_end_time_and_vacation() -> None:
+    """Twitch Helix liefert oft end_time=None & vacation – sauber formatieren ohne Crash."""
+    from datetime import UTC, datetime
+
+    from pandabot import format_twitch_schedule
+
+    raw = {
+        "data": {
+            "segments": [
+                {
+                    "start_time": "2026-12-27T13:45:00Z",
+                    "end_time": None,
+                    "title": "Sonntagsstreamo",
+                    "canceled_until": None,
+                    "category": None,
+                    "is_recurring": True,
+                },
+                {
+                    "start_time": "2027-01-07T14:15:00Z",
+                    "end_time": None,
+                    "title": "Donnerstagsstreamo",
+                    "canceled_until": None,
+                    "category": {"id": "1", "name": "Apex Legends"},
+                    "is_recurring": True,
+                },
+            ],
+            "vacation": {
+                "start_time": "2026-12-20T23:00:00Z",
+                "end_time": "2027-01-03T22:59:59Z",
+            },
+        }
+    }
+    now = datetime(2026, 12, 26, 18, 45, tzinfo=UTC)
+    summary = format_twitch_schedule(raw, now=now)
+    assert "Urlaubsmodus AKTIV" in summary
+    assert "Sonntagsstreamo" in summary
+    assert "[pausiert wg. Urlaub]" in summary
+    assert "Nächster regulärer Termin:" in summary
+    assert "Donnerstagsstreamo" in summary
+    assert "Apex Legends" in summary
+
+    empty = format_twitch_schedule({"data": {"segments": [], "vacation": None}}, now=now)
+    assert "Kein fester Stream-Termin" in empty

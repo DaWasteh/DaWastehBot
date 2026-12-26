@@ -9,10 +9,17 @@ config.json
 tokens.db
 user_memories/
 uservault/
+*_streamer_portfolio.md
+*_streamer_archive.json
 
-# LLM-Profile (enthalten API-Keys) und Control-Datei
+# LLM-Profile (enthalten API-Keys), lokale Bot-Regeln/Persönlichkeit & Control-Datei
 llm_profiles.json
 .pandabot_llm_control.json
+persona.json
+bot_rules.json
+sounds/*.mp3
+sounds/*.wav
+sounds/*.ogg
 
 # GUI-eigene venv
 .venv-gui/

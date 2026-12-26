@@ -17,19 +17,21 @@ concurrency:
 
 jobs:
   lint:
-    name: Lint (ruff)
+    name: Lint & Typecheck (ruff + mypy)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-      - name: Ruff installieren
-        run: pip install ruff
-      - name: Ruff Check
-        run: ruff check .
+      - name: Ruff & Mypy installieren
+        run: pip install ruff mypy
+      - name: Ruff Check (Python 3.11+ Ziel)
+        run: ruff check --target-version py311 .
       - name: Ruff Format Check
         run: ruff format --check .
+      - name: Mypy Typprüfung
+        run: mypy --python-version 3.11 --ignore-missing-imports *.py
 
   test:
     name: Import & Tests (Python ${{ matrix.python-version }})
@@ -58,7 +60,7 @@ jobs:
           TWITCH_BOT_ID: "0"
           TWITCH_OWNER_ID: "0"
         run: |
-          python -m compileall pandabot.py config.py
+          python -m compileall -q .
           python -c "import pandabot; print('Import OK:', pandabot.PandaBot.__name__)"
       - name: Tests ausführen
         env:

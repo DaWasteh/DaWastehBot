@@ -1,3 +1,4 @@
-# Modern cross-platform ttk theme. tkinter itself ships with Python on Windows;
-# on Linux install the OS package first (for example: sudo apt install python3-tk).
+# Modern cross-platform ttk theme + shared bot/overlay/research dependencies
+# for standalone .venv-gui environments.
+-r requirements.txt
 sv-ttk>=2.6,<3

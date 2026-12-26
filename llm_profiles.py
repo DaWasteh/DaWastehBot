@@ -1,26 +1,22 @@
-"""LLM profile management for PandaBot.
-
-Provides provider presets, profile storage (atomic, restricted permissions),
-model-ID normalisation and a control-file mechanism for runtime profile
-switching without restarting the bot.
+"""LLM profile management, model-list parsers & optional SSH tunnel helpers.
 
 Design notes
 ------------
+- Pure official API keys + local servers ONLY (no consumer subscription CLIs).
 - Secrets live only in a gitignored local JSON file (``llm_profiles.json``),
-  never in version control.  Environment variables from ``.env`` serve as a
+  never in version control. Environment variables from ``.env`` serve as a
   fallback for API keys.
 - The control file (``.pandabot_llm_control.json``) is written atomically by
   the GUI and polled by the running bot before each LLM request so that an
-  activated profile takes effect on the *next* request.
-- Google models use the *native* ``generateContent`` transport (not the
-  OpenAI-compatibility shim) because the MoE variant ``gemma-4-26b-a4b-it``
-  currently returns HTTP 500 on the OpenAI-compatible endpoint.
+  activated profile takes effect on the *next* request without restarting.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
+import sys
 import tempfile
 import time
 from dataclasses import asdict, dataclass, field
@@ -28,53 +24,46 @@ from pathlib import Path
 from typing import Any
 
 # --------------------------------------------------------------------------- #
-#  Provider presets
+#  Transport identifiers (pure API + Local)
 # --------------------------------------------------------------------------- #
 
-# Transport identifiers -- stored in profiles and control files.
 TRANSPORT_OPENAI = "openai"
 TRANSPORT_GOOGLE_NATIVE = "google_native"
-# CLI transports use official coding-agent CLIs headless/read-only.
-TRANSPORT_CLAUDE_CLI = "claude_cli"
-TRANSPORT_CODEX_CLI = "codex_cli"
-TRANSPORT_GEMINI_CLI = "gemini_cli"
-TRANSPORT_COPILOT_CLI = "copilot_cli"
+TRANSPORT_ANTHROPIC_NATIVE = "anthropic_native"
+TRANSPORT_AUTOTUNER = "autotuner"
 
-CLI_TRANSPORTS = frozenset(
-    {TRANSPORT_CLAUDE_CLI, TRANSPORT_CODEX_CLI, TRANSPORT_GEMINI_CLI, TRANSPORT_COPILOT_CLI}
-)
+LOCAL_PROVIDER_IDS = frozenset({"autotuner", "local", "ollama", "lmstudio"})
+
+# Legacy subscription CLI / coding-plan IDs removed in v2.0.
+LEGACY_UNSUPPORTED_PROVIDERS = frozenset({"claude_cli", "codex_cli", "gemini_cli", "copilot_cli"})
 
 
 @dataclass(frozen=True)
 class ProviderPreset:
-    """Static defaults for a well-known LLM provider."""
+    """Static defaults for a well-known local or cloud API LLM provider."""
 
     id: str
     label: str
     transport: str
     base_url: str
+    is_local: bool = False
     supports_system_role: bool = True
     send_repeat_penalty: bool = False
     send_llama_extras: bool = False
-    max_tokens_default: int = 512
+    max_tokens_default: int = 350
     timeout_default: float = 30.0
-    # Environment variable names consulted as API-key fallback.
     key_env_names: tuple[str, ...] = ()
-    # Static model suggestions for the GUI dropdown (stays editable). Useful
-    # for providers without a reliable public /models endpoint.
     model_suggestions: tuple[str, ...] = ()
 
     def models_url(self) -> str:
-        """Endpoint for listing available models.
-
-        For OpenAI-compatible providers this is ``{base}/models`` where *base*
-        is the chat/completions URL with the last path segment removed.
-        Google uses the native ``/v1beta/models`` list endpoint.
-        """
+        """Endpoint for listing available models."""
         if self.transport == TRANSPORT_GOOGLE_NATIVE:
-            # base_url already ends with /v1beta
             return self.base_url.rstrip("/") + "/models"
-        # OpenAI-compatible: replace trailing /chat/completions with /models
+        if self.transport == TRANSPORT_ANTHROPIC_NATIVE:
+            url = self.base_url.rstrip("/")
+            if url.endswith("/messages"):
+                return url[: -len("/messages")] + "/models"
+            return url + "/models"
         url = self.base_url.rstrip("/")
         for suffix in ("/chat/completions", "/completions"):
             if url.endswith(suffix):
@@ -89,25 +78,64 @@ class ProviderPreset:
         return self.base_url.rstrip("/") + f"/models/{clean}:generateContent"
 
 
-# Registry of built-in providers.  ``Custom`` lets the user point at any
-# OpenAI-compatible endpoint.
 PROVIDERS: dict[str, ProviderPreset] = {
     p.id: p
     for p in (
+        # --- Lokale Server (AutoTuner als bevorzugte Steuerung!) ---
+        ProviderPreset(
+            id="autotuner",
+            label="Lokal: AutoTuner (Auto-Discovery & Sampling-Sync)",
+            transport=TRANSPORT_AUTOTUNER,
+            base_url="http://127.0.0.1:1233/v1/chat/completions",
+            is_local=True,
+            supports_system_role=True,
+            send_repeat_penalty=False,
+            send_llama_extras=False,
+            max_tokens_default=1536,
+            timeout_default=60.0,
+            model_suggestions=("@active",),
+        ),
         ProviderPreset(
             id="local",
-            label="Local llama.cpp",
+            label="Lokal: llama.cpp (llama-server)",
             transport=TRANSPORT_OPENAI,
             base_url="http://127.0.0.1:1235/v1/chat/completions",
+            is_local=True,
             supports_system_role=True,
             send_repeat_penalty=True,
             send_llama_extras=True,
-            max_tokens_default=80,
-            timeout_default=20.0,
+            max_tokens_default=220,
+            timeout_default=25.0,
         ),
         ProviderPreset(
+            id="ollama",
+            label="Lokal: Ollama (OpenAI-API)",
+            transport=TRANSPORT_OPENAI,
+            base_url="http://127.0.0.1:11434/v1/chat/completions",
+            is_local=True,
+            supports_system_role=True,
+            send_repeat_penalty=False,
+            send_llama_extras=False,
+            max_tokens_default=260,
+            timeout_default=35.0,
+            model_suggestions=("qwen2.5:7b", "gemma3:12b", "llama3.1:8b"),
+        ),
+        ProviderPreset(
+            id="lmstudio",
+            label="Lokal: LM Studio",
+            transport=TRANSPORT_OPENAI,
+            base_url="http://127.0.0.1:1234/v1/chat/completions",
+            is_local=True,
+            supports_system_role=True,
+            send_repeat_penalty=False,
+            send_llama_extras=False,
+            max_tokens_default=260,
+            timeout_default=30.0,
+        ),
+        # --- Offizielle Cloud-APIs (API-Key) ---
+        ProviderPreset(
             id="google_native",
-            label="Google Gemini (native generateContent)",
+            label="Cloud API: Google Gemini / Gemma (native)",
             transport=TRANSPORT_GOOGLE_NATIVE,
             base_url="https://generativelanguage.googleapis.com/v1beta",
             supports_system_role=True,
@@ -116,116 +144,99 @@ PROVIDERS: dict[str, ProviderPreset] = {
             max_tokens_default=1024,
             timeout_default=45.0,
             key_env_names=("GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_LLM_API_KEY"),
+            model_suggestions=(
+                "gemma-4-31b-it",
+                "gemma-4-26b-a4b-it",
+                "gemini-2.5-flash",
+                "gemini-2.5-flash-lite",
+            ),
+        ),
+        ProviderPreset(
+            id="anthropic_native",
+            label="Cloud API: Anthropic Claude (native Messages API)",
+            transport=TRANSPORT_ANTHROPIC_NATIVE,
+            base_url="https://api.anthropic.com/v1/messages",
+            supports_system_role=True,
+            send_repeat_penalty=False,
+            send_llama_extras=False,
+            max_tokens_default=400,
+            timeout_default=35.0,
+            key_env_names=("ANTHROPIC_API_KEY",),
+            model_suggestions=("claude-sonnet-4-5", "claude-haiku-4-5", "claude-opus-4-5"),
         ),
         ProviderPreset(
             id="openai",
-            label="OpenAI",
+            label="Cloud API: OpenAI",
             transport=TRANSPORT_OPENAI,
             base_url="https://api.openai.com/v1/chat/completions",
-            max_tokens_default=300,
+            max_tokens_default=350,
             timeout_default=30.0,
             key_env_names=("OPENAI_API_KEY",),
+            model_suggestions=("gpt-4.1-mini", "gpt-4.1", "gpt-4o-mini"),
         ),
         ProviderPreset(
             id="openrouter",
-            label="OpenRouter",
+            label="Cloud API: OpenRouter",
             transport=TRANSPORT_OPENAI,
             base_url="https://openrouter.ai/api/v1/chat/completions",
-            max_tokens_default=300,
-            timeout_default=30.0,
+            max_tokens_default=350,
+            timeout_default=35.0,
             key_env_names=("OPENROUTER_API_KEY",),
         ),
         ProviderPreset(
             id="groq",
-            label="Groq",
+            label="Cloud API: Groq",
             transport=TRANSPORT_OPENAI,
             base_url="https://api.groq.com/openai/v1/chat/completions",
-            max_tokens_default=300,
-            timeout_default=30.0,
+            max_tokens_default=350,
+            timeout_default=25.0,
             key_env_names=("GROQ_API_KEY",),
         ),
         ProviderPreset(
             id="mistral",
-            label="Mistral AI",
+            label="Cloud API: Mistral AI",
             transport=TRANSPORT_OPENAI,
             base_url="https://api.mistral.ai/v1/chat/completions",
-            max_tokens_default=300,
+            max_tokens_default=350,
             timeout_default=30.0,
             key_env_names=("MISTRAL_API_KEY",),
         ),
         ProviderPreset(
+            id="deepseek",
+            label="Cloud API: DeepSeek",
+            transport=TRANSPORT_OPENAI,
+            base_url="https://api.deepseek.com/chat/completions",
+            max_tokens_default=350,
+            timeout_default=35.0,
+            key_env_names=("DEEPSEEK_API_KEY",),
+            model_suggestions=("deepseek-chat", "deepseek-reasoner"),
+        ),
+        ProviderPreset(
             id="xai",
-            label="xAI (Grok)",
+            label="Cloud API: xAI (Grok)",
             transport=TRANSPORT_OPENAI,
             base_url="https://api.x.ai/v1/chat/completions",
-            max_tokens_default=300,
+            max_tokens_default=350,
             timeout_default=30.0,
             key_env_names=("XAI_API_KEY",),
         ),
         ProviderPreset(
             id="zai",
-            label="Z.AI (GLM, API-Key)",
+            label="Cloud API: Z.AI (GLM Standard-API)",
             transport=TRANSPORT_OPENAI,
             base_url="https://api.z.ai/api/paas/v4/chat/completions",
-            max_tokens_default=300,
+            max_tokens_default=350,
             timeout_default=45.0,
             key_env_names=("ZAI_API_KEY", "Z_AI_API_KEY", "ZHIPU_API_KEY"),
             model_suggestions=("glm-4.7", "glm-4.6", "glm-4.5-air"),
         ),
         ProviderPreset(
-            id="zai_coding",
-            label="Z.AI Coding-Plan (Abo-Endpoint, GLM)",
-            transport=TRANSPORT_OPENAI,
-            base_url="https://api.z.ai/api/coding/paas/v4/chat/completions",
-            max_tokens_default=300,
-            timeout_default=45.0,
-            key_env_names=("ZAI_API_KEY", "Z_AI_API_KEY", "ZHIPU_API_KEY"),
-            model_suggestions=("glm-4.7", "glm-4.6"),
-        ),
-        ProviderPreset(
             id="custom",
-            label="Custom OpenAI-compatible",
+            label="Custom OpenAI-kompatible API",
             transport=TRANSPORT_OPENAI,
             base_url="",
-            max_tokens_default=300,
+            max_tokens_default=350,
             timeout_default=30.0,
-        ),
-        # --- CLI / Abo providers (official CLIs, headless, read-only) ---
-        ProviderPreset(
-            id="claude_cli",
-            label="Claude Code CLI (Abo)",
-            transport=TRANSPORT_CLAUDE_CLI,
-            base_url="",
-            supports_system_role=False,
-            max_tokens_default=300,
-            timeout_default=45.0,
-        ),
-        ProviderPreset(
-            id="codex_cli",
-            label="OpenAI Codex CLI (Abo)",
-            transport=TRANSPORT_CODEX_CLI,
-            base_url="",
-            supports_system_role=False,
-            max_tokens_default=300,
-            timeout_default=45.0,
-        ),
-        ProviderPreset(
-            id="gemini_cli",
-            label="Google Gemini CLI (Abo)",
-            transport=TRANSPORT_GEMINI_CLI,
-            base_url="",
-            supports_system_role=False,
-            max_tokens_default=300,
-            timeout_default=45.0,
-        ),
-        ProviderPreset(
-            id="copilot_cli",
-            label="GitHub Copilot CLI (Abo)",
-            transport=TRANSPORT_COPILOT_CLI,
-            base_url="",
-            supports_system_role=False,
-            max_tokens_default=300,
-            timeout_default=45.0,
         ),
     )
 }
@@ -235,8 +246,6 @@ PROVIDERS: dict[str, ProviderPreset] = {
 #  Model-ID normalisation
 # --------------------------------------------------------------------------- #
 
-# Known Google/Gemma model aliases.  The correct IDs per the official docs
-# (2026-07-02) are ``gemma-4-31b-it`` and ``gemma-4-26b-a4b-it``.
 GOOGLE_MODEL_ALIASES: dict[str, str] = {
     "gemini-4-31b-it": "gemma-4-31b-it",
     "google/gemma-4-31b-it": "gemma-4-31b-it",
@@ -251,14 +260,8 @@ GOOGLE_MODEL_ALIASES: dict[str, str] = {
 
 
 def normalize_model_id(model: str, *, provider: str = "") -> str:
-    """Normalise a model ID for requests.
-
-    - Strips a ``models/`` prefix (Google list endpoint returns IDs like
-      ``models/gemma-4-31b-it``).
-    - Fixes common Gemma typos for the Google provider.
-    """
+    """Normalise a model ID for requests."""
     model = model.strip()
-    # Strip Google list-endpoint prefix.
     if model.startswith("models/"):
         model = model[len("models/") :]
     if provider in ("google_native", "google"):
@@ -267,7 +270,7 @@ def normalize_model_id(model: str, *, provider: str = "") -> str:
 
 
 # --------------------------------------------------------------------------- #
-#  Local .env fallback (the standalone GUI does not import config.py)
+#  Local .env fallback (standalone GUI does not import config.py)
 # --------------------------------------------------------------------------- #
 
 
@@ -308,25 +311,25 @@ def _dotenv_first(*names: str) -> str:
 
 @dataclass
 class LLMProfile:
-    """A complete, self-contained LLM configuration."""
+    """A complete, self-contained local or API LLM configuration."""
 
     name: str = ""
     provider: str = "custom"
     api_key: str = ""
     endpoint: str = ""
     model: str = ""
-    max_tokens: int = 512
-    temperature: float = 0.8
-    top_p: float = 0.95
+    max_tokens: int = 350
+    temperature: float = 0.75
+    top_p: float = 0.92
     timeout: float = 30.0
     use_system_role: bool = True
     send_repeat_penalty: bool = False
     send_llama_extras: bool = False
     repeat_penalty: float = 1.15
+    delegate_sampling: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
-        # Normalise model ID on serialization so stale data self-heals.
         d["model"] = normalize_model_id(self.model, provider=self.provider)
         return d
 
@@ -334,32 +337,44 @@ class LLMProfile:
     def from_dict(cls, data: dict[str, Any]) -> LLMProfile:
         known = {f.name for f in cls.__dataclass_fields__.values()}  # type: ignore[attr-defined]
         filtered = {k: v for k, v in data.items() if k in known}
+        # Migrate legacy zai_coding Abo-Endpoint cleanly to standard Z.AI API.
+        if filtered.get("provider") == "zai_coding":
+            filtered["provider"] = "zai"
+            ep = str(filtered.get("endpoint") or "")
+            if "/api/coding/" in ep:
+                filtered["endpoint"] = ep.replace("/api/coding/", "/api/")
         prof = cls(**filtered)
         prof.model = normalize_model_id(prof.model, provider=prof.provider)
         return prof
 
     @classmethod
     def from_preset(cls, name: str, provider_id: str) -> LLMProfile:
-        """Create a profile pre-filled from a provider preset."""
         preset = PROVIDERS.get(provider_id, PROVIDERS["custom"])
         return cls(
             name=name,
             provider=preset.id,
             endpoint=preset.base_url,
+            model=preset.model_suggestions[0] if preset.id == "autotuner" else "",
             max_tokens=preset.max_tokens_default,
             timeout=preset.timeout_default,
             use_system_role=preset.supports_system_role,
             send_repeat_penalty=preset.send_repeat_penalty,
             send_llama_extras=preset.send_llama_extras,
-            temperature=0.8,
-            top_p=0.95,
+            temperature=0.75,
+            top_p=0.92,
             repeat_penalty=1.15,
+            delegate_sampling=(preset.id == "autotuner"),
         )
 
     def resolve_api_key(self) -> str:
-        """Return the stored key, then environment or local ``.env`` fallback."""
+        """Return the stored key, AutoTuner discovery token, or env/.env fallback."""
         if self.api_key:
             return self.api_key
+        if self.provider == "autotuner":
+            from autotuner_client import discover_autotuner
+
+            disc = discover_autotuner()
+            return disc.token if disc.enabled else ""
         preset = PROVIDERS.get(self.provider)
         if not preset:
             return ""
@@ -370,7 +385,13 @@ class LLMProfile:
         return _dotenv_first(*preset.key_env_names)
 
     def effective_endpoint(self) -> str:
-        """The endpoint to use: profile override or provider default."""
+        """The endpoint to use: AutoTuner discovery, profile override, or default."""
+        if self.provider == "autotuner":
+            from autotuner_client import discover_autotuner
+
+            disc = discover_autotuner()
+            if disc.enabled:
+                return disc.chat_completions_url
         preset = PROVIDERS.get(self.provider)
         endpoint = self.endpoint or (preset.base_url if preset else "")
         if self.transport() == TRANSPORT_GOOGLE_NATIVE:
@@ -381,13 +402,12 @@ class LLMProfile:
         return endpoint
 
     def transport(self) -> str:
-        """Transport type for this profile's provider."""
         preset = PROVIDERS.get(self.provider)
         return preset.transport if preset else TRANSPORT_OPENAI
 
 
 # --------------------------------------------------------------------------- #
-#  Profile store  (atomic, restricted-permission JSON)
+#  Profile store (atomic, restricted-permission JSON)
 # --------------------------------------------------------------------------- #
 
 DEFAULT_PROFILES_PATH = Path(__file__).resolve().parent / "llm_profiles.json"
@@ -402,7 +422,6 @@ def _atomic_write(path: Path, data: str) -> None:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        # Best-effort restrictive permissions before the rename.
         _try_restrict_perms(Path(tmp_name))
         os.replace(tmp_name, path)
     except BaseException:
@@ -411,16 +430,13 @@ def _atomic_write(path: Path, data: str) -> None:
         except OSError:
             pass
         raise
-    # Apply again after rename (some OSes reset on replace).
     _try_restrict_perms(path)
 
 
 def _try_restrict_perms(path: Path) -> None:
-    """Set 0600 on POSIX; on Windows rely on per-user ACLs (no-op here)."""
     try:
         os.chmod(path, 0o600)
     except OSError:
-        # Windows chmod is advisory only; acceptable.
         pass
 
 
@@ -431,8 +447,6 @@ class ProfileStore:
     path: Path = DEFAULT_PROFILES_PATH
     profiles: dict[str, LLMProfile] = field(default_factory=dict)
     active: str = ""
-
-    # ----- load / save -------------------------------------------------- #
 
     @classmethod
     def load(cls, path: Path | str = DEFAULT_PROFILES_PATH) -> ProfileStore:
@@ -445,6 +459,11 @@ class ProfileStore:
         except (json.JSONDecodeError, OSError):
             return store
         for name, pdict in raw.get("profiles", {}).items():
+            if not isinstance(pdict, dict):
+                continue
+            # Skip removed consumer-subscription CLI entries cleanly on load.
+            if str(pdict.get("provider", "")) in LEGACY_UNSUPPORTED_PROVIDERS:
+                continue
             store.profiles[name] = LLMProfile.from_dict(pdict)
         store.active = raw.get("active", "")
         if store.active and store.active not in store.profiles:
@@ -457,8 +476,6 @@ class ProfileStore:
             "profiles": {name: prof.to_dict() for name, prof in self.profiles.items()},
         }
         _atomic_write(self.path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-
-    # ----- CRUD --------------------------------------------------------- #
 
     def upsert(self, profile: LLMProfile) -> None:
         self.profiles[profile.name] = profile
@@ -484,13 +501,7 @@ DEFAULT_CONTROL_PATH = Path(__file__).resolve().parent / ".pandabot_llm_control.
 
 
 def _control_dict(profile: LLMProfile) -> dict[str, Any]:
-    """Serialise a profile for the control file (consumed by the bot).
-
-    Bewusst OHNE API-Key: Der Key lebt nur in ``llm_profiles.json`` bzw. der
-    ``.env``; der Bot löst ihn beim Übernehmen des Profils selbst über
-    :func:`resolve_control_api_key` auf. So liegt das Secret nicht in einer
-    zweiten Datei herum.
-    """
+    """Serialise a profile for the control file (consumed by the bot, NO key)."""
     return {
         "profile_name": profile.name,
         "provider": profile.provider,
@@ -505,6 +516,7 @@ def _control_dict(profile: LLMProfile) -> dict[str, Any]:
         "send_repeat_penalty": profile.send_repeat_penalty,
         "send_llama_extras": profile.send_llama_extras,
         "repeat_penalty": profile.repeat_penalty,
+        "delegate_sampling": profile.delegate_sampling,
         "timestamp": time.time(),
     }
 
@@ -515,7 +527,6 @@ def write_control_file(profile: LLMProfile, path: Path | str = DEFAULT_CONTROL_P
 
 
 def read_control_file(path: Path | str = DEFAULT_CONTROL_PATH) -> dict[str, Any] | None:
-    """Read the control file; returns ``None`` if missing or invalid."""
     p = Path(path)
     if not p.exists():
         return None
@@ -528,14 +539,7 @@ def read_control_file(path: Path | str = DEFAULT_CONTROL_PATH) -> dict[str, Any]
 def resolve_control_api_key(
     data: dict[str, Any], profiles_path: Path | str = DEFAULT_PROFILES_PATH
 ) -> str:
-    """Resolve the API key for a control-file profile switch.
-
-    Reihenfolge:
-    1. Key direkt in der Control-Datei (Alt-Format, Rückwärtskompatibilität).
-    2. Gespeicherter Key des benannten Profils in ``llm_profiles.json``
-       (inkl. dessen Env-/.env-Fallback über :meth:`LLMProfile.resolve_api_key`).
-    3. Env-/.env-Fallback allein anhand des Providers.
-    """
+    """Resolve the API key for a control-file profile switch."""
     direct = data.get("api_key")
     if isinstance(direct, str) and direct:
         return direct
@@ -547,3 +551,172 @@ def resolve_control_api_key(
             return key
     fallback = LLMProfile(name="", provider=str(data.get("provider", "custom")))
     return fallback.resolve_api_key()
+
+
+# --------------------------------------------------------------------------- #
+#  Model-list request builders & parsers
+# --------------------------------------------------------------------------- #
+
+
+def build_models_request(endpoint: str, api_key: str, transport: str) -> tuple[str, dict[str, str]]:
+    """Build (url, headers) for a GET /models request."""
+    if transport == TRANSPORT_GOOGLE_NATIVE:
+        url = endpoint.rstrip("/") + "/models"
+        headers = {"x-goog-api-key": api_key}
+        return url, headers
+    if transport == TRANSPORT_ANTHROPIC_NATIVE:
+        url = endpoint.rstrip("/")
+        if url.endswith("/messages"):
+            url = url[: -len("/messages")] + "/models"
+        else:
+            url = url + "/models"
+        headers = {
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+        }
+        return url, headers
+
+    url = endpoint.rstrip("/")
+    for suffix in ("/chat/completions", "/completions"):
+        if url.endswith(suffix):
+            url = url[: -len(suffix)] + "/models"
+            break
+    else:
+        url = url + "/models"
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    return url, headers
+
+
+def parse_openai_models(raw_json: str) -> list[str]:
+    """Parse an OpenAI-compatible ``GET /models`` response."""
+    try:
+        data = json.loads(raw_json)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(data, dict):
+        return []
+    models: list[str] = []
+    for entry in data.get("data", []):
+        if not isinstance(entry, dict):
+            continue
+        model_id = entry.get("id")
+        if isinstance(model_id, str) and model_id.strip():
+            models.append(model_id.strip())
+    return sorted(set(models))
+
+
+def parse_google_models(raw_json: str) -> list[str]:
+    """Parse a Google ``GET /v1beta/models`` response."""
+    try:
+        data = json.loads(raw_json)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(data, dict):
+        return []
+    models: list[str] = []
+    for entry in data.get("models", []):
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name", "")
+        methods = entry.get("supportedGenerationMethods", [])
+        if "generateContent" not in methods:
+            continue
+        clean = name.removeprefix("models/") if name.startswith("models/") else name
+        if clean:
+            models.append(clean)
+    return sorted(set(models))
+
+
+def parse_anthropic_models(raw_json: str) -> list[str]:
+    """Parse an Anthropic ``GET /v1/models`` response."""
+    return parse_openai_models(raw_json)
+
+
+def parse_models_for_transport(raw: str, transport: str) -> list[str]:
+    if transport == TRANSPORT_GOOGLE_NATIVE:
+        return parse_google_models(raw)
+    if transport == TRANSPORT_ANTHROPIC_NATIVE:
+        return parse_anthropic_models(raw)
+    models = parse_openai_models(raw)
+    if transport == TRANSPORT_AUTOTUNER:
+        return ["@active", *models]
+    return models
+
+
+# --------------------------------------------------------------------------- #
+#  Optional SSH tunnel for forwarding a remote personal llama-server
+# --------------------------------------------------------------------------- #
+
+
+def find_executable(name: str) -> str | None:
+    """Find an executable on PATH (used for optional SSH port forwarding)."""
+    discovered = shutil.which(name)
+    if discovered and Path(discovered).is_file():
+        return discovered
+    if sys.platform == "win32":
+        system32_ssh = (
+            Path(os.getenv("WINDIR", r"C:\Windows")) / "System32" / "OpenSSH" / f"{name}.exe"
+        )
+        if system32_ssh.is_file():
+            return str(system32_ssh)
+    return None
+
+
+@dataclass(frozen=True)
+class SSHTunnelConfig:
+    """Configuration for a local SSH port-forward tunnel."""
+
+    host: str = ""
+    user: str = ""
+    ssh_port: int = 22
+    identity_file: str = ""
+    local_port: int = 8080
+    remote_host: str = "127.0.0.1"
+    remote_port: int = 8080
+
+    def validate(self) -> str | None:
+        if not self.host:
+            return "SSH-Host fehlt."
+        if not self.user:
+            return "SSH-User fehlt."
+        if self.local_port < 1 or self.local_port > 65535:
+            return "Local Port muss zwischen 1 und 65535 liegen."
+        if self.remote_port < 1 or self.remote_port > 65535:
+            return "Remote Port muss zwischen 1 und 65535 liegen."
+        if self.ssh_port < 1 or self.ssh_port > 65535:
+            return "SSH Port muss zwischen 1 und 65535 liegen."
+        return None
+
+    def local_endpoint(self) -> str:
+        return f"http://127.0.0.1:{self.local_port}/v1/chat/completions"
+
+
+def build_ssh_tunnel_command(cfg: SSHTunnelConfig) -> list[str]:
+    """Build an SSH local-forward command as an argument list (no shell)."""
+    exe = find_executable("ssh")
+    if not exe:
+        raise FileNotFoundError(
+            "SSH ('ssh') nicht im PATH gefunden. Installiere einen OpenSSH-Client."
+        )
+    error = cfg.validate()
+    if error:
+        raise ValueError(error)
+
+    args = [
+        exe,
+        "-N",
+        "-L",
+        f"127.0.0.1:{cfg.local_port}:{cfg.remote_host}:{cfg.remote_port}",
+        "-p",
+        str(cfg.ssh_port),
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "ServerAliveInterval=30",
+    ]
+    if cfg.identity_file:
+        args.extend(["-i", cfg.identity_file])
+    args.append(f"{cfg.user}@{cfg.host}")
+    return args

@@ -1,9 +1,4 @@
-# Windows-Batchdateien MUSS CRLF haben, sonst frisst cmd.exe das erste
-# Zeichen jeder Zeile (set -> et, REM -> EM, cd -> d, if -> f).
-*.bat   text eol=crlf
-*.cmd   text eol=crlf
-*.ps1   text eol=crlf
-
-# Unix-Shell und Python bleiben LF.
-*.sh    text eol=lf
-*.py    text eol=lf
+# Einheitliche Zeilenenden über Windows & Linux CI hinweg:
+# Windows-.bat-Launcher MÜSSEN zwingend CRLF behalten (cmd.exe bricht sonst Zeilen).
+* text=auto
+*.bat text eol=crlf

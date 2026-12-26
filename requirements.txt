@@ -3,3 +3,8 @@
 twitchio>=3.2,<4
 aiohttp>=3.9.1
 python-dotenv>=1.0
+
+# Integrierte sichere Internet-Recherche (Zero-TOCTOU SSRF-Schutz + DuckDuckGo/Wiki/News)
+httpx>=0.28.0
+ddgs>=9.0.0
+beautifulsoup4>=4.14.3

@@ -1,11 +1,11 @@
 @echo off
 setlocal
+set "PYTHONUTF8=1"
 
-REM Wechsle in den Ordner, in dem diese BAT-Datei liegt.
+REM Wechsle in den Ordner dieser BAT-Datei.
 cd /d "%~dp0"
 
-REM Virtuelle Umgebung aktivieren.
-if not exist ".venv\Scripts\activate.bat" (
+if not exist ".venv\Scripts\python.exe" (
     echo [FEHLER] .venv wurde nicht gefunden.
     echo Bitte erst installieren/anlegen, z.B.:
     echo   python -m venv .venv
@@ -15,10 +15,5 @@ if not exist ".venv\Scripts\activate.bat" (
     exit /b 1
 )
 
-call ".venv\Scripts\activate.bat"
-
-REM PandaBot starten.
-python pandabot.py
-
-REM Fenster offen lassen, falls der Bot beendet wird oder ein Fehler auftritt.
+".venv\Scripts\python.exe" pandabot.py
 pause
